@@ -23,6 +23,7 @@ import tempfile
 import subprocess
 import hashlib
 from pathlib import Path
+from http.cookiejar import MozillaCookieJar
 from datetime import datetime, timedelta
 from urllib.parse import urlparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -40,11 +41,10 @@ except ImportError:
 
 # ─── Constants ───────────────────────────────────────────────────
 APP_NAME = "0xONI Downloader"
-APP_VERSION = "2.0.0"
+APP_VERSION = "3.0.0"
 DOWNLOAD_DIR = Path("downloads")
 DOWNLOAD_DIR.mkdir(exist_ok=True)
 COOKIES_FILE = Path(__file__).parent / "cookies.txt"
-_HAS_COOKIES = COOKIES_FILE.exists()
 
 # ─── Counters ────────────────────────────────────────────────────
 VISITOR_COUNT_FILE = Path("visitor_count.json")
@@ -221,6 +221,192 @@ def get_random_user_agent() -> str:
     import random
     return random.choice(agents)
 
+# ─── Cookies (cookies.txt / cookiesfrombrowser) ──────────────────
+COOKIE_MODE_AUTO = 'auto'
+COOKIE_MODE_FILE = 'file'
+COOKIE_MODE_NONE = 'none'
+COOKIE_BROWSERS = ['chrome', 'firefox', 'edge', 'brave', 'chromium', 'opera', 'vivaldi', 'safari']
+COOKIE_MODES = [COOKIE_MODE_AUTO, COOKIE_MODE_FILE, *COOKIE_BROWSERS, COOKIE_MODE_NONE]
+# Сайты, для которых в режиме "Авто" берутся куки из браузера
+COOKIE_BROWSER_SITES = ('youtube.com', 'youtu.be', 'vk.com', 'vkvideo.ru', 'twitch.tv')
+COOKIE_MODE_LABELS = {
+    COOKIE_MODE_AUTO: 'Авто (cookies.txt → браузер)',
+    COOKIE_MODE_FILE: 'Только cookies.txt',
+    'chrome': 'Chrome',
+    'firefox': 'Firefox',
+    'edge': 'Edge',
+    'brave': 'Brave',
+    'chromium': 'Chromium',
+    'opera': 'Opera',
+    'vivaldi': 'Vivaldi',
+    'safari': 'Safari',
+    COOKIE_MODE_NONE: 'Не использовать',
+}
+
+def load_settings() -> dict:
+    """Read settings.json (пустой dict при ошибке)."""
+    try:
+        if SETTINGS_FILE.exists():
+            data = json.loads(SETTINGS_FILE.read_text(encoding='utf-8'))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+def save_settings(settings: dict):
+    try:
+        tmp = SETTINGS_FILE.with_suffix('.json.tmp')
+        tmp.write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding='utf-8')
+        tmp.replace(SETTINGS_FILE)
+    except Exception:
+        pass
+
+def get_cookie_mode() -> str:
+    """Источник кук: auto | file | none | имя браузера."""
+    mode = str(load_settings().get('cookie_mode', COOKIE_MODE_AUTO) or COOKIE_MODE_AUTO).strip().lower()
+    return mode if mode in COOKIE_MODES else COOKIE_MODE_AUTO
+
+def browser_cookie_db_paths(browser: str) -> list[Path]:
+    """Стандартные пути к базе кук браузера (для авто-определения)."""
+    home = Path.home()
+    if sys.platform.startswith('win'):
+        local = Path(os.environ.get('LOCALAPPDATA', home / 'AppData' / 'Local'))
+        roaming = Path(os.environ.get('APPDATA', home / 'AppData' / 'Roaming'))
+        if browser == 'opera':
+            return [roaming / 'Opera Software' / 'Opera Stable' / 'Network' / 'Cookies']
+        if browser == 'firefox':
+            return list((roaming / 'Mozilla' / 'Firefox' / 'Profiles').glob('*.default*/cookies.sqlite'))
+        dirs = {
+            'chrome': local / 'Google' / 'Chrome' / 'User Data' / 'Default',
+            'chromium': local / 'Chromium' / 'User Data' / 'Default',
+            'edge': local / 'Microsoft' / 'Edge' / 'User Data' / 'Default',
+            'brave': local / 'BraveSoftware' / 'Brave-Browser' / 'User Data' / 'Default',
+            'vivaldi': local / 'Vivaldi' / 'User Data' / 'Default',
+        }
+        if browser in dirs:
+            return [dirs[browser] / 'Network' / 'Cookies', dirs[browser] / 'Cookies']
+        return []
+    if sys.platform == 'darwin':
+        app_dir = home / 'Library' / 'Application Support'
+        if browser == 'safari':
+            return [home / 'Library' / 'Cookies' / 'Cookies.binarycookies']
+        if browser == 'opera':
+            return [app_dir / 'com.operasoftware.Opera' / 'Network' / 'Cookies']
+        if browser == 'firefox':
+            return list((app_dir / 'Firefox' / 'Profiles').glob('*.default*/cookies.sqlite'))
+        dirs = {
+            'chrome': app_dir / 'Google' / 'Chrome' / 'Default',
+            'chromium': app_dir / 'Chromium' / 'Default',
+            'edge': app_dir / 'Microsoft Edge' / 'Default',
+            'brave': app_dir / 'BraveSoftware' / 'Brave-Browser' / 'Default',
+            'vivaldi': app_dir / 'Vivaldi' / 'Default',
+        }
+        if browser in dirs:
+            return [dirs[browser] / 'Network' / 'Cookies', dirs[browser] / 'Cookies']
+        return []
+    # Linux / BSD
+    cfg = Path(os.environ.get('XDG_CONFIG_HOME', home / '.config'))
+    if browser == 'firefox':
+        return (list((home / '.mozilla' / 'firefox').glob('*.default*/cookies.sqlite')) +
+                list((home / 'snap' / 'firefox' / 'common' / '.mozilla' / 'firefox').glob('*.default*/cookies.sqlite')))
+    if browser == 'opera':
+        return [cfg / 'opera' / 'Network' / 'Cookies', cfg / 'opera' / 'Cookies']
+    dirs = {
+        'chrome': ['google-chrome', 'google-chrome-beta'],
+        'chromium': ['chromium'],
+        'edge': ['microsoft-edge'],
+        'brave': ['BraveSoftware' / 'Brave-Browser'],
+        'vivaldi': ['vivaldi'],
+    }
+    if browser in dirs:
+        out = []
+        for d in dirs[browser]:
+            out.extend([cfg / d / 'Default' / 'Network' / 'Cookies', cfg / d / 'Default' / 'Cookies'])
+        return out
+    return []
+
+def detect_cookie_browser() -> str | None:
+    """Первый браузер, у которого найден профиль с куками (или None)."""
+    for browser in COOKIE_BROWSERS:
+        try:
+            if any(p.exists() for p in browser_cookie_db_paths(browser)):
+                return browser
+        except Exception:
+            continue
+    return None
+
+def ytdlp_supports_browser(browser: str) -> bool:
+    """Умеет ли установленный yt-dlp читать куки из этого браузера сам."""
+    try:
+        from yt_dlp.cookies import SUPPORTED_BROWSERS, extract_cookies_from_browser  # noqa: F401
+        return browser in SUPPORTED_BROWSERS
+    except Exception:
+        return False
+
+def export_browser_cookies_netscape(browser: str, out_path: Path | None = None) -> Path | None:
+    """Fallback для старого yt-dlp: экспорт кук браузера в Netscape-файл через browser-cookie3."""
+    if not BROWSER_COOKIES:
+        return None
+    loaders = {
+        'chrome': 'chrome', 'chromium': 'chromium', 'firefox': 'firefox',
+        'edge': 'edge', 'brave': 'brave', 'opera': 'opera',
+        'vivaldi': 'vivaldi', 'safari': 'safari',
+    }
+    loader_name = loaders.get(browser)
+    loader = getattr(browser_cookie3, loader_name, None) if loader_name else None
+    if loader is None:
+        return None
+    try:
+        jar = loader()
+        if not len(jar):
+            return None
+    except Exception:
+        return None
+    try:
+        path = Path(out_path) if out_path else Path(tempfile.gettempdir()) / f'vd_cookies_{browser}.txt'
+        mj = MozillaCookieJar(str(path))
+        for cookie in jar:
+            mj.set_cookie(cookie)
+        mj.save(ignore_discard=True, ignore_expires=True)
+        try:
+            os.chmod(path, 0o600)
+        except Exception:
+            pass
+        return path
+    except Exception:
+        return None
+
+def get_cookie_opts(url: str) -> dict:
+    """
+    Опции кук для yt-dlp:
+      - cookiesfrombrowser=(browser,) — yt-dlp сам читает куки браузера;
+      - cookiefile=... — явный cookies.txt (или fallback-экспорт через browser-cookie3).
+    Режимы: auto (cookies.txt, иначе браузер для VK/Twitch/YouTube),
+            file (только cookies.txt), none, либо конкретный браузер.
+    """
+    mode = get_cookie_mode()
+    if mode == COOKIE_MODE_NONE:
+        return {}
+    has_file = COOKIES_FILE.exists()
+    if mode == COOKIE_MODE_FILE:
+        return {'cookiefile': str(COOKIES_FILE)} if has_file else {}
+    if mode == COOKIE_MODE_AUTO:
+        if has_file:
+            return {'cookiefile': str(COOKIES_FILE)}
+        low = (url or '').lower()
+        if not any(domain in low for domain in COOKIE_BROWSER_SITES):
+            return {}
+        browser = detect_cookie_browser()
+    else:
+        browser = mode
+    if not browser:
+        return {}
+    if ytdlp_supports_browser(browser):
+        return {'cookiesfrombrowser': (browser,)}
+    exported = export_browser_cookies_netscape(browser)
+    return {'cookiefile': str(exported)} if exported else {}
+
 # ─── Site-specific configuration ─────────────────────────────────
 def get_site_presets(url: str) -> dict:
     """
@@ -230,14 +416,8 @@ def get_site_presets(url: str) -> dict:
     url_low = url.lower()
     opts = {}
     
-    # YouTube
+    # YouTube — без жёстких player_client/skip: выбор форматов отдан yt-dlp
     if 'youtube.com' in url_low or 'youtu.be' in url_low:
-        opts['extractor_args'] = {
-            'youtube': {
-                'player_client': ['android_vr', 'android', 'web'],
-                'skip': ['hls', 'dash'],
-            }
-        }
         opts['user_agent'] = get_random_user_agent()
     
     # Rutube
@@ -251,12 +431,6 @@ def get_site_presets(url: str) -> dict:
         opts['extractor_args'] = {'vk': {}}
         opts['referer'] = 'https://vk.com/'
         opts['user_agent'] = get_random_user_agent()
-        if BROWSER_COOKIES:
-            try:
-                cj = browser_cookie3.load(domain_name='vk.com')
-                opts['cookiefile'] = cj
-            except Exception:
-                pass
     
     # Dzen / Zen.Yandex
     elif 'dzen.ru' in url_low or 'zen.yandex.ru' in url_low:
@@ -276,35 +450,33 @@ def get_site_presets(url: str) -> dict:
     # Twitch
     elif 'twitch.tv' in url_low:
         opts['user_agent'] = get_random_user_agent()
-        if BROWSER_COOKIES:
-            try:
-                cj = browser_cookie3.load(domain_name='twitch.tv')
-                opts['cookiefile'] = cj
-            except Exception:
-                pass
     
     # Generic — random UA still helps
     else:
         opts['user_agent'] = get_random_user_agent()
     
+    # Cookies (cookies.txt / cookiesfrombrowser) — VK, Twitch, YouTube и др.
+    opts.update(get_cookie_opts(url))
     return opts
 
 # ─── yt-dlp Auto-updater ─────────────────────────────────────────
+def is_frozen() -> bool:
+    """True для PyInstaller-сборки (встроенный yt-dlp обновляется только с приложением)."""
+    return bool(getattr(sys, 'frozen', False))
+
 class YtDlpUpdater:
-    """Checks and updates yt-dlp from PyPI."""
-    
+    """Checks and updates yt-dlp from PyPI (в исходниках; в frozen EXE — сообщение)."""
+
+    FROZEN_MESSAGE = 'yt-dlp встроен в сборку — обновление выходит вместе с новой версией приложения'
+
     @staticmethod
     def get_local_version() -> str | None:
+        """Версия встроенного yt_dlp (напрямую из пакета, без subprocess — работает и в EXE)."""
         try:
-            result = subprocess.run(
-                [sys.executable, '-m', 'yt_dlp', '--version'],
-                capture_output=True, text=True, timeout=10
-            )
-            if result.returncode == 0:
-                return result.stdout.strip()
+            from yt_dlp.version import __version__
+            return __version__
         except Exception:
-            pass
-        return None
+            return getattr(yt_dlp, '__version__', None)
 
     @staticmethod
     def get_latest_version() -> str | None:
@@ -322,6 +494,11 @@ class YtDlpUpdater:
     @staticmethod
     def update(log_callback=None) -> tuple[bool, str]:
         """Update yt-dlp via pip. Returns (success, message)."""
+        if is_frozen():
+            msg = f'ℹ {YtDlpUpdater.FROZEN_MESSAGE}'
+            if log_callback:
+                log_callback(msg, '#fbbf24')
+            return False, msg
         try:
             if log_callback:
                 log_callback("Обновление yt-dlp...", '#38bdf8')
@@ -1096,12 +1273,8 @@ async def main_page():
             'abort_on_error': False,
         }
         
-        # Site presets
+        # Site presets + cookies (cookies.txt / cookiesfrombrowser — не перетираем)
         ydl_opts.update(get_site_presets(url))
-        
-        # Cookies file
-        if _HAS_COOKIES:
-            ydl_opts['cookiefile'] = str(COOKIES_FILE)
         
         # Download range — качаем сразу фрагмент, не весь файл
         has_trim = trim_start_sec is not None and trim_end_sec is not None
@@ -1511,6 +1684,10 @@ async def main_page():
 
     # ── yt-dlp update check ──────────────────────────────────────
     async def check_ytdlp_update():
+        if is_frozen():
+            add_log(f'ℹ {YtDlpUpdater.FROZEN_MESSAGE}', '#fbbf24')
+            ui.notify(YtDlpUpdater.FROZEN_MESSAGE, type='info', position='top')
+            return
         add_log('Проверка обновлений yt-dlp...', '#38bdf8')
         local = YtDlpUpdater.get_local_version()
         latest = await run.io_bound(YtDlpUpdater.get_latest_version)
@@ -1576,7 +1753,10 @@ async def main_page():
             paste_btn = ui.button(icon='content_paste').props('flat round size=sm').tooltip('Вставить из буфера')
             preview_btn = ui.button(icon='search', color=None).props('flat').tooltip('Анализировать')
             thumb_btn = ui.button(icon='image').props('flat round size=sm').tooltip('Скачать обложку')
-            update_btn = ui.button(icon='sync').props('flat round size=sm').tooltip('Проверить обновления yt-dlp')
+            update_btn = ui.button(icon='sync').props('flat round size=sm').tooltip(
+                'yt-dlp встроен в сборку (обновляется с приложением)' if is_frozen()
+                else 'Проверить обновления yt-dlp'
+            )
         
         # Preview strip
         with ui.row().classes('w-full p-3 mb-4 items-center gap-4') as preview_row:
@@ -1611,6 +1791,41 @@ async def main_page():
             audio_only = ui.checkbox('🎵 Только аудио (MP3)').props('color=indigo')
             subtitles_opt = ui.checkbox('📝 Субтитры (RU/EN)').props('color=indigo')
             enable_trim = ui.checkbox('✂️ Обрезать по времени').props('color=indigo')
+        
+        # Cookies source row (cookies.txt / браузер)
+        with ui.row().classes('w-full gap-3 mt-3 items-center flex-wrap'):
+            cookie_select = ui.select(
+                COOKIE_MODE_LABELS,
+                value=get_cookie_mode(),
+                label='🍪 Куки для VK / Twitch / YouTube',
+            ).props('outlined dense').classes('flex-1 min-w-[220px] max-w-sm')
+            cookie_hint = ui.label('').classes('text-xs').style('color: var(--fg-muted)')
+        
+        def describe_cookie_mode(mode: str) -> str:
+            if mode == COOKIE_MODE_NONE:
+                return 'куки не используются'
+            if mode == COOKIE_MODE_FILE:
+                return 'cookies.txt ' + ('найден' if COOKIES_FILE.exists() else 'не найден')
+            if mode == COOKIE_MODE_AUTO:
+                if COOKIES_FILE.exists():
+                    return 'используется cookies.txt'
+                detected = detect_cookie_browser()
+                return f'браузер: {detected}' if detected else 'браузер не найден — выберите вручную'
+            return f'браузер: {mode}'
+        
+        def refresh_cookie_hint():
+            cookie_hint.set_text(describe_cookie_mode(get_cookie_mode()))
+        
+        def on_cookie_mode_change(e):
+            mode = e.value if e.value in COOKIE_MODES else COOKIE_MODE_AUTO
+            settings = load_settings()
+            settings['cookie_mode'] = mode
+            save_settings(settings)
+            refresh_cookie_hint()
+            add_log(f'🍪 Источник кук: {COOKIE_MODE_LABELS.get(mode, mode)}', '#38bdf8')
+        
+        cookie_select.on('update:model-value', on_cookie_mode_change)
+        refresh_cookie_hint()
         
         # Trim time inputs (hidden until enabled)
         with ui.column().classes('w-full gap-2 mt-2') as trim_row:
