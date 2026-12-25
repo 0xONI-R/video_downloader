@@ -1,0 +1,39 @@
+# ── Runtime / пользовательские данные ──────────────────────────────
+cookies.txt
+settings.json
+history.json
+visitor_count.json
+download_count.json
+downloads/
+*.part
+*.ytdl
+
+# ── Python ──────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# ── Виртуальные окружения ───────────────────────────────────────────
+.venv/
+venv/
+env/
+
+# ── Сборка (PyInstaller) ────────────────────────────────────────────
+build/
+dist/
+*.spec
+*.egg-info/
+
+# ── Временные файлы / архивы ────────────────────────────────────────
+*.zip
+*.tmp
+*.log
+
+# ── IDE / ОС ────────────────────────────────────────────────────────
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
