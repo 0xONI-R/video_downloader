@@ -26,10 +26,10 @@ import ipaddress
 import threading
 import tempfile
 import subprocess
-import hashlib
+import zipfile
 from pathlib import Path
 from http.cookiejar import MozillaCookieJar
-from datetime import datetime, timedelta
+from datetime import datetime
 from urllib.parse import urlparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
@@ -65,6 +65,14 @@ DEFAULT_HOST = '127.0.0.1'
 DEFAULT_MAX_FILESIZE = 2 * 1024 ** 3      # 2 GiB
 DEFAULT_MAX_PLAYLIST_ITEMS = 50
 DEFAULT_MAX_URL_LENGTH = 2048
+DEFAULT_SUBTITLE_LANGS = ('ru', 'en')
+DEFAULT_DOWNLOAD_RETRIES = 10
+DEFAULT_FRAGMENT_RETRIES = 10
+DEFAULT_EXTRACTOR_RETRIES = 3
+DEFAULT_SOCKET_TIMEOUT = 30
+DEFAULT_MAX_QUEUE_ITEMS = 20
+PLAYLIST_PAGE_SIZE = 50          # сколько видео плейлиста рисуем за раз («Показать ещё»)
+PLAYLIST_ZIP_THRESHOLD = 5       # больше этого числа файлов — отдаём одним ZIP
 _SIZE_UNITS = {'': 1, 'B': 1, 'K': 1024, 'KB': 1024, 'M': 1024 ** 2,
                'MB': 1024 ** 2, 'G': 1024 ** 3, 'GB': 1024 ** 3,
                'T': 1024 ** 4, 'TB': 1024 ** 4}
@@ -122,6 +130,33 @@ def get_max_playlist_items() -> int:
 
 def get_max_url_length() -> int:
     return _env_positive_int('VD_MAX_URL_LENGTH', DEFAULT_MAX_URL_LENGTH, 65536)
+
+
+def get_subtitle_langs() -> list[str]:
+    """Языки субтитров (ручные + авто): VD_SUBTITLE_LANGS='ru,en'."""
+    raw = _env_str('VD_SUBTITLE_LANGS')
+    langs = [part.strip() for part in raw.split(',') if part.strip()]
+    return langs or list(DEFAULT_SUBTITLE_LANGS)
+
+
+def get_download_retries() -> int:
+    return _env_positive_int('VD_DOWNLOAD_RETRIES', DEFAULT_DOWNLOAD_RETRIES, 100)
+
+
+def get_fragment_retries() -> int:
+    return _env_positive_int('VD_FRAGMENT_RETRIES', DEFAULT_FRAGMENT_RETRIES, 100)
+
+
+def get_extractor_retries() -> int:
+    return _env_positive_int('VD_EXTRACTOR_RETRIES', DEFAULT_EXTRACTOR_RETRIES, 20)
+
+
+def get_socket_timeout() -> int:
+    return _env_positive_int('VD_SOCKET_TIMEOUT', DEFAULT_SOCKET_TIMEOUT, 600)
+
+
+def get_max_queue_items() -> int:
+    return _env_positive_int('VD_MAX_QUEUE_ITEMS', DEFAULT_MAX_QUEUE_ITEMS, 500)
 
 
 def resolve_storage_secret() -> str:
@@ -491,6 +526,45 @@ def safe_filename(title: str, max_length: int = 120) -> str:
         name = name[:max_length-3] + '...'
     return name or 'video'
 
+def parse_url_lines(text: str) -> list[str]:
+    """Многострочный ввод очереди: по одной ссылке в строке, без пустых и дублей."""
+    seen = set()
+    urls = []
+    for line in (text or '').splitlines():
+        url = line.strip()
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        urls.append(url)
+    return urls
+
+
+def build_zip_archive(file_paths, zip_path: Optional[str] = None) -> Path:
+    """Упаковывает файлы в ZIP (отдача плейлиста одним архивом).
+
+    Имена внутри архива уникализируются; пустой список — ValueError.
+    """
+    paths = [Path(p) for p in file_paths if os.path.isfile(p)]
+    if not paths:
+        raise ValueError('Нет файлов для архива')
+    if zip_path is None:
+        fd, zip_path = tempfile.mkstemp(prefix='vd_playlist_', suffix='.zip')
+        os.close(fd)
+    dest = Path(zip_path)
+    used = set()
+    with zipfile.ZipFile(dest, 'w', compression=zipfile.ZIP_STORED) as zf:
+        for path in paths:
+            name = path.name
+            base, suffix = os.path.splitext(name)
+            counter = 2
+            while name in used:
+                name = f'{base}_{counter}{suffix}'
+                counter += 1
+            used.add(name)
+            zf.write(path, arcname=name)
+    return dest
+
+
 def get_random_user_agent() -> str:
     """Return a random modern User-Agent string."""
     agents = [
@@ -851,6 +925,86 @@ def cleanup_downloads(max_age_minutes: int = 30, max_size_gb: int = 5):
         if deleted_fifo:
             print(f'🧹 Deleted {deleted_fifo} files by FIFO (>{max_size_gb}GB)')
 
+# ─── yt-dlp options ───────────────────────────────────────────────
+def build_ydl_opts(url: str, audio_only_flag: bool, quality_val: str,
+                   fmt_val: str, speed_val: str, subtitles_flag: bool,
+                   custom_format_id: str = None,
+                   trim_start_sec: float = None, trim_end_sec: float = None) -> dict:
+    """Build yt-dlp options: site presets, retries/timeouts, format, subtitles."""
+    outtmpl = str(DOWNLOAD_DIR / '%(title).80s_%(id)s_%(epoch)d.%(ext)s')
+
+    ydl_opts = {
+        'outtmpl': outtmpl,
+        'restrictfilenames': True,
+        'quiet': True,
+        'no_warnings': True,
+        'noprogress': True,
+        'continuedl': True,
+        'abort_on_error': False,
+        'playlistend': get_max_playlist_items(),
+        # Устойчивость сети: повторы и таймауты (настраиваются через VD_*)
+        'retries': get_download_retries(),
+        'fragment_retries': get_fragment_retries(),
+        'extractor_retries': get_extractor_retries(),
+        'socket_timeout': get_socket_timeout(),
+        'file_access_retries': 3,
+    }
+    max_filesize = get_max_filesize()
+    if max_filesize is not None:
+        ydl_opts['max_filesize'] = max_filesize
+
+    # Site presets + cookies (cookies.txt / cookiesfrombrowser — не перетираем)
+    ydl_opts.update(get_site_presets(url))
+
+    # Download range — качаем сразу фрагмент, не весь файл
+    has_trim = trim_start_sec is not None and trim_end_sec is not None
+    if has_trim:
+        ydl_opts['download_ranges'] = lambda info, ydl: [{
+            'start_time': trim_start_sec,
+            'end_time': trim_end_sec,
+        }]
+        ydl_opts['force_keyframes_at_cuts'] = True
+
+    # Format selection
+    if audio_only_flag:
+        ydl_opts['format'] = 'bestaudio/best'
+        ydl_opts['postprocessors'] = [{
+            'key': 'FFmpegExtractAudio',
+            'preferredcodec': 'mp3',
+            'preferredquality': '192',
+        }]
+    elif has_trim:
+        # download_ranges requires merged stream — force 'best'
+        ydl_opts['format'] = 'best'
+    elif custom_format_id:
+        ydl_opts['format'] = custom_format_id
+    else:
+        if quality_val != 'Авто':
+            ydl_opts['format'] = (
+                f'bestvideo[height<={quality_val}]+bestaudio/'
+                f'best[height<={quality_val}]'
+            )
+        else:
+            ydl_opts['format'] = 'bestvideo+bestaudio/best'
+
+        if fmt_val != 'best':
+            ydl_opts['merge_output_format'] = fmt_val
+
+    # Rate limit
+    if speed_val != 'Без ограничения':
+        rate = speed_val.replace('M', '000000').replace('K', '000')
+        ydl_opts['ratelimit'] = int(rate)
+
+    # Subtitles: ручные + автоматические (RU/EN или VD_SUBTITLE_LANGS)
+    if subtitles_flag:
+        ydl_opts['writesubtitles'] = True
+        ydl_opts['writeautomaticsub'] = True
+        ydl_opts['subtitleslangs'] = get_subtitle_langs()
+        ydl_opts['subtitlesformat'] = 'srt/best'
+
+    return ydl_opts
+
+
 # ─── Main Page ────────────────────────────────────────────────────
 @ui.page('/')
 async def main_page():
@@ -1147,12 +1301,15 @@ async def main_page():
     client_log = []
     is_downloading = False
     cancel_requested = False
+    queue_active = False
+    queue_cancel = False
     before_files = set()
     progress_info = {'percent': 0.0, 'speed': '?', 'eta': '?', 'phase': 'idle', 'convert_start': 0}
     history_data = load_history()  # persist across page reloads
     current_video_info = None
     playlist_videos = []
     playlist_skipped = set()
+    playlist_visible = PLAYLIST_PAGE_SIZE
     selected_format_id = None
     available_formats = []
     dark_mode = True
@@ -1201,7 +1358,7 @@ async def main_page():
                 with ui.row().classes('w-full items-center gap-3 py-2') as row:
                     row.style('border-bottom: 1px solid var(--border);')
                     ui.icon('video_file', size='16px').classes('text-indigo-400/60')
-                    ui.label(fname).classes('text-sm flex-1 truncate').style(f'color: var(--fg-secondary)')
+                    ui.label(fname).classes('text-sm flex-1 truncate').style('color: var(--fg-secondary)')
                     ui.label(f'{sz:.1f} MB').classes('text-xs tabular-nums').style('color: var(--fg-muted)')
 
     def add_history_item(filename: str, size_mb: float, full_path: str):
@@ -1270,8 +1427,6 @@ async def main_page():
                 filesize = f.get('filesize') or f.get('filesize_approx') or 0
                 vcodec = f.get('vcodec', 'none')
                 acodec = f.get('acodec', 'none')
-                fps = f.get('fps') or 0
-                tbr = f.get('tbr') or 0
                 note = f.get('format_note', '')
                 
                 # Build human-readable description
@@ -1410,9 +1565,8 @@ async def main_page():
             for i, fmt in enumerate(available_formats[:15]):
                 fid = fmt['format_id']
                 desc = fmt['description']
-                height = fmt['height']
                 
-                with ui.row().classes('format-row w-full items-center gap-3') as row:
+                with ui.row().classes('format-row w-full items-center gap-3'):
                     # Radio-like indicator
                     is_sel = (selected_format_id == fid)
                     indicator = '●' if is_sel else '○'
@@ -1436,7 +1590,7 @@ async def main_page():
 
     # ── Playlist analysis ─────────────────────────────────────────
     async def analyze_playlist(url: str):
-        nonlocal playlist_videos, playlist_skipped
+        nonlocal playlist_videos, playlist_skipped, playlist_visible
         try:
             url = validate_user_url(url)
             max_items = get_max_playlist_items()
@@ -1463,6 +1617,7 @@ async def main_page():
             videos = await run.io_bound(get_pl)
             playlist_videos = videos
             playlist_skipped = set()
+            playlist_visible = PLAYLIST_PAGE_SIZE
             
             pl_title = ''
             try:
@@ -1485,7 +1640,13 @@ async def main_page():
             ui.notify(f'Ссылка отклонена: {e}', type='error', position='top')
         except Exception as e:
             add_log(f'Ошибка плейлиста: {str(e)[:80]}', '#f87171')
-            ui.notify(f'Ошибка анализа плейлиста: {str(e)[:60]}', type='error')
+            ui.notify(f'Ошибка анализа плейлиста: {str(e)[:60]}', type='error', position='top')
+
+    def show_more_playlist():
+        """Показать следующую порцию видео плейлиста (пагинация по PLAYLIST_PAGE_SIZE)."""
+        nonlocal playlist_visible
+        playlist_visible = min(playlist_visible + PLAYLIST_PAGE_SIZE, len(playlist_videos))
+        render_playlist()
 
     def render_playlist():
         playlist_col.clear()
@@ -1504,9 +1665,9 @@ async def main_page():
             select_all_btn.on('click', lambda: select_all_playlist())
             deselect_all_btn.on('click', lambda: deselect_all_playlist())
             
-            # Video list (show up to 50, scrollable)
+            # Video list (по страницам, scrollable)
             with ui.scroll_area().classes('w-full max-h-80'):
-                for i, v in enumerate(playlist_videos[:50]):
+                for i, v in enumerate(playlist_videos[:playlist_visible]):
                     vid = v
                     title = vid.get('title', f'Видео {i+1}')[:100]
                     duration = vid.get('duration') or 0
@@ -1519,19 +1680,18 @@ async def main_page():
                         cls += ' skipped'
                     
                     with ui.row().classes(f'{cls} w-full items-center gap-3'):
-                        cb = ui.checkbox('').props('dense').bind_value_to(
-                            target_object=None,
-                            forward=lambda x, idx=i: idx not in playlist_skipped,
-                            backward=None,
-                        )
+                        cb = ui.checkbox('').props('dense')
                         cb.set_value(not skipped)
                         cb.on('update:model-value', lambda v, idx=i: toggle_playlist_video(idx, v))
                         
                         ui.label(f'{i+1}. {title}').classes('text-xs flex-1 truncate').style('color: var(--fg-secondary)')
                         ui.label(dur_str).classes('text-xs tabular-nums').style('color: var(--fg-muted)')
             
-            if len(playlist_videos) > 50:
-                ui.label(f'... и ещё {len(playlist_videos) - 50} видео').classes('text-xs text-gray-500 mt-2')
+            if len(playlist_videos) > playlist_visible:
+                remaining = len(playlist_videos) - playlist_visible
+                ui.button(f'Показать ещё ({remaining})', icon='expand_more') \
+                    .props('flat dense size=sm').classes('mt-2') \
+                    .on('click', lambda: show_more_playlist())
 
     def toggle_playlist_video(idx: int, selected: bool):
         if selected:
@@ -1552,98 +1712,22 @@ async def main_page():
         add_log('Снят выбор со всех видео', '#a78bfa')
 
     # ── Download logic ────────────────────────────────────────────
-    def build_ydl_opts(url: str, audio_only_flag: bool, quality_val: str, 
-                       fmt_val: str, speed_val: str, subtitles_flag: bool,
-                       custom_format_id: str = None,
-                       trim_start_sec: float = None, trim_end_sec: float = None) -> dict:
-        """Build yt-dlp options with site-specific presets."""
-        outtmpl = str(DOWNLOAD_DIR / '%(title).80s_%(id)s_%(epoch)d.%(ext)s')
-        
-        ydl_opts = {
-            'outtmpl': outtmpl,
-            'restrictfilenames': True,
-            'quiet': True,
-            'no_warnings': True,
-            'noprogress': True,
-            'continuedl': True,
-            'abort_on_error': False,
-            'playlistend': get_max_playlist_items(),
-        }
-        max_filesize = get_max_filesize()
-        if max_filesize is not None:
-            ydl_opts['max_filesize'] = max_filesize
-        
-        # Site presets + cookies (cookies.txt / cookiesfrombrowser — не перетираем)
-        ydl_opts.update(get_site_presets(url))
-        
-        # Download range — качаем сразу фрагмент, не весь файл
-        has_trim = trim_start_sec is not None and trim_end_sec is not None
-        if has_trim:
-            ydl_opts['download_ranges'] = lambda info, ydl: [{
-                'start_time': trim_start_sec,
-                'end_time': trim_end_sec,
-            }]
-            ydl_opts['force_keyframes_at_cuts'] = True
-        
-        # Format selection
-        if audio_only_flag:
-            ydl_opts['format'] = 'bestaudio/best'
-            ydl_opts['postprocessors'] = [{
-                'key': 'FFmpegExtractAudio',
-                'preferredcodec': 'mp3',
-                'preferredquality': '192',
-            }]
-        elif has_trim:
-            # download_ranges requires merged stream — force 'best'
-            ydl_opts['format'] = 'best'
-        elif custom_format_id:
-            ydl_opts['format'] = custom_format_id
-        else:
-            if quality_val != 'Авто':
-                ydl_opts['format'] = (
-                    f'bestvideo[height<={quality_val}]+bestaudio/'
-                    f'best[height<={quality_val}]'
-                )
-            else:
-                ydl_opts['format'] = 'bestvideo+bestaudio/best'
-            
-            if fmt_val != 'best':
-                ydl_opts['merge_output_format'] = fmt_val
-        
-        # Rate limit
-        if speed_val != 'Без ограничения':
-            rate = speed_val.replace('M', '000000').replace('K', '000')
-            ydl_opts['ratelimit'] = int(rate)
-        
-        # Subtitles
-        if subtitles_flag:
-            ydl_opts['writesubtitles'] = True
-            ydl_opts['subtitleslangs'] = ['ru', 'en']
-            ydl_opts['subtitlesformat'] = 'srt'
-        
-        return ydl_opts
-
     async def start_download(e=None):
         nonlocal is_downloading, cancel_requested, before_files, current_video_info
         
         if is_downloading:
-            return
+            return False
         
         url = (url_input.value or '').strip()
         if not url:
             ui.notify('Вставь корректную ссылку', type='warning', position='top')
-            return
+            return False
         try:
             url = validate_user_url(url)
         except ValueError as e:
             add_log(f'Ссылка отклонена: {e}', '#f87171')
             ui.notify(f'Ссылка отклонена: {e}', type='error', position='top')
-            return
-        
-        # Detect if playlist
-        is_playlist = ('playlist' in url.lower() or 'list=' in url.lower() or 
-                       '/channel/' in url.lower() or '/@' in url.lower() or
-                       '/c/' in url.lower())
+            return False
         
         is_downloading = True
         cancel_requested = False
@@ -1661,6 +1745,7 @@ async def main_page():
         progress.value = 0
         progress_info.update({'percent': 0, 'speed': '?', 'eta': '?', 'phase': 'idle', 'convert_start': 0})
         error_occurred = False
+        success = False
         
         add_log(f'▶ Начинаю: {url}', '#38bdf8')
         set_status('Подключаюсь...', 'active')
@@ -1746,7 +1831,7 @@ async def main_page():
                     error_occurred = True
                     add_log('✗ Файл не найден после загрузки', '#f87171')
                     set_status('Файл не найден', 'error')
-                    return
+                    return False
             
             add_log(f'✓ Сохранено: {Path(actual_file).name}', '#4ade80')
             progress.value = 1.0
@@ -1768,6 +1853,7 @@ async def main_page():
             
             # Cleanup on cancel
             if cancel_requested:
+                success = False
                 deleted = 0
                 for f in DOWNLOAD_DIR.iterdir():
                     try:
@@ -1789,6 +1875,7 @@ async def main_page():
                     ui.notify('Файл отправлен в браузер!', type='positive', position='top')
                     add_log(f'→ Отправлено ({size_mb:.1f} MB)', '#7dd3fc')
                     add_history_item(Path(actual_file).name, size_mb, actual_file)
+                    success = True
                     # Cleanup moved file if still exists
                     try:
                         if os.path.exists(actual_file):
@@ -1811,12 +1898,89 @@ async def main_page():
             else:
                 set_status('Ошибка', 'error')
 
+        return success
+
     async def cancel_download():
-        nonlocal cancel_requested
+        nonlocal cancel_requested, queue_cancel
         cancel_requested = True
+        if queue_active:
+            queue_cancel = True
         add_log('⏹ Отмена загрузки...', '#fbbf24')
         set_status('Отмена...', 'error')
         ui.notify('Останавливаю загрузку...', type='warning', position='top')
+
+    # ── Multi-URL queue ───────────────────────────────────────────
+    def render_queue_rows(urls: list[str]):
+        """Рисует строки статуса очереди, возвращает список label-элементов."""
+        queue_col.clear()
+        labels = []
+        with queue_col:
+            for url in urls:
+                lbl = ui.label(f'• {url}').classes('text-xs w-full truncate') \
+                    .style('color: var(--fg-muted)')
+                labels.append(lbl)
+        return labels
+
+    async def start_batch_download(e=None):
+        """Последовательная обработка очереди: по одной ссылке в строке."""
+        nonlocal queue_active, queue_cancel
+        if is_downloading:
+            return
+        urls = parse_url_lines(url_queue_input.value)
+        if not urls:
+            ui.notify('Вставь хотя бы одну ссылку (по одной в строке)', type='warning', position='top')
+            return
+        limit = get_max_queue_items()
+        if len(urls) > limit:
+            add_log(f'⚠ Очередь обрезана до {limit} ссылок (VD_MAX_QUEUE_ITEMS)', '#fbbf24')
+            ui.notify(f'Слишком много ссылок — обработаю первые {limit}', type='warning', position='top')
+            urls = urls[:limit]
+
+        queue_active = True
+        queue_cancel = False
+        queue_btn.classes(add='hidden')
+        labels = render_queue_rows(urls)
+        total = len(urls)
+        ok_count = 0
+        failed_count = 0
+        add_log(f'📚 Очередь: {total} ссылок', '#38bdf8')
+        try:
+            for i, raw_url in enumerate(urls):
+                lbl = labels[i]
+                if queue_cancel:
+                    lbl.set_text(f'⏹ отменено — {raw_url}')
+                    lbl.style('color: var(--fg-muted)')
+                    continue
+                try:
+                    url = validate_user_url(raw_url)
+                except ValueError as err:
+                    failed_count += 1
+                    lbl.set_text(f'✗ отклонено ({err}) — {raw_url}')
+                    lbl.style('color: #f87171')
+                    add_log(f'✗ [{i+1}/{total}] Ссылка отклонена: {err}', '#f87171')
+                    continue
+                lbl.set_text(f'⏳ {i+1}/{total} — {raw_url}')
+                lbl.style('color: #fbbf24')
+                set_status(f'Очередь: {i+1}/{total}', 'active')
+                url_input.set_value(url)
+                ok = await start_download()
+                if ok:
+                    ok_count += 1
+                    lbl.set_text(f'✓ скачано — {raw_url}')
+                    lbl.style('color: #4ade80')
+                else:
+                    failed_count += 1
+                    lbl.set_text(f'✗ ошибка — {raw_url}')
+                    lbl.style('color: #f87171')
+        finally:
+            queue_active = False
+            queue_cancel = False
+            queue_btn.classes(remove='hidden')
+            add_log(f'📚 Очередь завершена: {ok_count} успешно, {failed_count} с ошибкой',
+                    '#4ade80' if not failed_count else '#fbbf24')
+            ui.notify(f'Очередь: {ok_count} успешно, {failed_count} ошибок',
+                      type='positive' if not failed_count else 'warning', position='top')
+            set_status('Готов к работе', 'idle')
 
     # ── Playlist download ─────────────────────────────────────────
     async def download_playlist_action():
@@ -1825,6 +1989,8 @@ async def main_page():
         if not playlist_videos:
             ui.notify('Сначала проанализируйте плейлист', type='warning')
             return
+        
+        playlist_before = set(f.name for f in DOWNLOAD_DIR.iterdir()) if DOWNLOAD_DIR.exists() else set()
         
         # Filter selected videos (cap list size + validate each URL)
         max_items = get_max_playlist_items()
@@ -1929,21 +2095,36 @@ async def main_page():
             
             # Cleanup & send files
             cleanup_downloads()
-            
-            # Send downloaded files
-            for f in sorted(DOWNLOAD_DIR.iterdir(), key=os.path.getmtime, reverse=True):
-                if f.suffix not in ('.part', '.ytdl'):
-                    try:
-                        size_mb = f.stat().st_size / (1024 * 1024)
-                        send_file_to_browser(str(f))
+
+            # Только файлы, появившиеся за этот запуск (старые не трогаем)
+            new_files = [
+                f for f in sorted(DOWNLOAD_DIR.iterdir(), key=os.path.getmtime, reverse=True)
+                if f.name not in playlist_before and f.suffix not in ('.part', '.ytdl')
+            ]
+            if new_files:
+                try:
+                    if len(new_files) > PLAYLIST_ZIP_THRESHOLD:
+                        # Много файлов — отдаём одним ZIP-архивом вместо 5 ссылок
+                        zip_name = f'playlist_{int(time.time())}.zip'
+                        zip_path = build_zip_archive([str(f) for f in new_files],
+                                                     str(DOWNLOAD_DIR / zip_name))
+                        size_mb = zip_path.stat().st_size / (1024 * 1024)
+                        send_file_to_browser(str(zip_path))
                         increment_download()
-                        add_history_item(f.name, size_mb, str(f))
-                        await asyncio.sleep(0.5)
-                    except Exception:
-                        break
-                    # Stop after sending 5 files to avoid flooding
-                    if completed - failed >= 5:
-                        break
+                        add_history_item(zip_path.name, size_mb, str(zip_path))
+                        add_log(f'🗜 Плейлист упакован в ZIP: {len(new_files)} файлов, '
+                                f'{size_mb:.1f} MB', '#7dd3fc')
+                        for f in new_files:
+                            cleanup_temp(str(f))
+                    else:
+                        for f in new_files:
+                            size_mb = f.stat().st_size / (1024 * 1024)
+                            send_file_to_browser(str(f))
+                            increment_download()
+                            add_history_item(f.name, size_mb, str(f))
+                            await asyncio.sleep(0.3)
+                except Exception as send_err:
+                    add_log(f'✗ Ошибка отдачи файлов плейлиста: {str(send_err)[:80]}', '#fb923c')
 
     # ── Thumbnail download ────────────────────────────────────────
     async def download_thumbnail(e=None):
@@ -2089,6 +2270,19 @@ async def main_page():
                 else 'Проверить обновления yt-dlp'
             )
         
+        # Multi-URL queue (collapsible, one URL per line)
+        with ui.expansion('📚 Очередь: несколько ссылок', icon='playlist_add') \
+                .classes('w-full mb-4').props('header-class="text-sm text-gray-400"'):
+            url_queue_input = ui.textarea(
+                placeholder='Вставьте ссылки — по одной в строке (YouTube, Rutube, VK, ...)'
+            ).props('outlined dense autogrow').classes('w-full').style('font-size:0.9rem;')
+            with ui.row().classes('w-full items-center gap-2 mt-1'):
+                queue_btn = ui.button('▶ ОБРАБОТАТЬ ОЧЕРЕДЬ', icon='playlist_add_check') \
+                    .props('no-caps').classes('btn-ghost text-sm')
+                ui.label(f'по одной ссылке в строке · до {get_max_queue_items()} за раз') \
+                    .classes('text-xs').style('color: var(--fg-muted)')
+            queue_col = ui.column().classes('w-full gap-1 mt-2')
+
         # Preview strip
         with ui.row().classes('w-full p-3 mb-4 items-center gap-4') as preview_row:
             preview_row.style('background:var(--input-bg);border-radius:var(--radius-sm);border:1px solid var(--border);')
@@ -2365,6 +2559,7 @@ async def main_page():
     thumb_btn.on('click', download_thumbnail)
     update_btn.on('click', check_ytdlp_update)
     playlist_btn.on('click', analyze_and_show_playlist)
+    queue_btn.on('click', start_batch_download)
     playlist_dl_btn.on('click', start_playlist_download)
     playlist_cancel_btn.on('click', cancel_playlist_download)
     clear_log_btn_el.on('click', clear_log_btn)
