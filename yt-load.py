@@ -457,74 +457,9 @@ def format_size(bytes_value) -> str:
         bytes_value /= 1024
     return f"{bytes_value:.1f} PB"
 
-def format_speed(bytes_per_second) -> str:
-    if not bytes_per_second:
-        return "0 B/s"
-    for unit in ['B/s', 'KB/s', 'MB/s', 'GB/s']:
-        if bytes_per_second < 1024:
-            return f"{bytes_per_second:.1f} {unit}"
-        bytes_per_second /= 1024
-    return f"{bytes_per_second:.1f} TB/s"
-
-def extract_domain(url: str) -> str:
-    try:
-        parsed = urlparse(url)
-        domain = parsed.netloc.lower()
-        domain = re.sub(r'^www\.', '', domain)
-        return domain
-    except Exception:
-        return ''
-
 def get_free_disk_mb(path) -> float:
     usage = shutil.disk_usage(path)
     return usage.free / (1024 * 1024)
-
-def validate_time_input(val: str) -> str | None:
-    val = val.strip()
-    if not val:
-        return ''
-    if val.isdigit():
-        return val
-    if re.match(r'^\d{1,2}:\d{2}(:\d{2})?$', val):
-        return val
-    return None
-
-async def apply_ffmpeg_trim(input_path: str, start: str, end: str) -> str | None:
-    """Обрезает видео через ffmpeg -ss/-to без перекодировки. Возвращает путь к обрезанному файлу."""
-    if not os.path.exists(input_path):
-        return None
-    if not start and not end:
-        return None
-    if not shutil.which('ffmpeg'):
-        return None
-    # Имя: video_trimmed.mp4
-    p = Path(input_path)
-    output_path = str(p.with_stem(p.stem + '_trimmed'))
-    cmd = ['ffmpeg', '-i', input_path]
-    if start:
-        cmd.extend(['-ss', start])
-    if end:
-        cmd.extend(['-to', end])
-    cmd.extend(['-c', 'copy', output_path, '-y'])
-    try:
-        process = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-        )
-        await process.communicate()
-        if process.returncode == 0 and os.path.exists(output_path):
-            return output_path
-    except Exception:
-        pass
-    return None
-
-def safe_filename(title: str, max_length: int = 120) -> str:
-    """Sanitize filename — remove problematic characters."""
-    # Remove path separators and other dangerous chars
-    name = re.sub(r'[<>:"/\\|?*]', '_', title)
-    name = re.sub(r'\s+', ' ', name).strip()
-    if len(name) > max_length:
-        name = name[:max_length-3] + '...'
-    return name or 'video'
 
 def parse_url_lines(text: str) -> list[str]:
     """Многострочный ввод очереди: по одной ссылке в строке, без пустых и дублей."""
@@ -1003,6 +938,26 @@ def build_ydl_opts(url: str, audio_only_flag: bool, quality_val: str,
         ydl_opts['subtitlesformat'] = 'srt/best'
 
     return ydl_opts
+
+
+# ─── Confirmation dialog ──────────────────────────────────────────
+async def confirm_dialog(message: str, ok: str = 'Да', cancel: str = 'Нет') -> bool:
+    """Модальное подтверждение на ui.dialog.
+
+    В NiceGUI 4 нет встроенного ``confirm`` (он был в 1.x), поэтому диалог
+    собирается из ui.dialog/ui.card и ожидается через ``await dialog``.
+    Закрытие по ESC/клику вне окна трактуется как отказ.
+    """
+    with ui.dialog() as dialog, ui.card().classes('gap-3 p-4'):
+        ui.label(message).classes('text-base')
+        with ui.row().classes('w-full justify-end gap-2'):
+            ui.button(cancel, on_click=lambda: dialog.submit(False)).props('flat')
+            ui.button(ok, on_click=lambda: dialog.submit(True)).props('color=primary')
+    try:
+        return bool(await dialog)
+    finally:
+        if not dialog.is_deleted:
+            dialog.delete()
 
 
 # ─── Main Page ────────────────────────────────────────────────────
@@ -2207,17 +2162,16 @@ async def main_page():
         if local and latest:
             add_log(f'yt-dlp: локальная {local} / последняя {latest}', '#94a3b8')
             if local != latest:
-                result = await clarify_update(f'Доступна новая версия yt-dlp: {local} → {latest}. Обновить?')
+                result = await confirm_dialog(
+                    f'Доступна новая версия yt-dlp: {local} → {latest}. Обновить?',
+                    ok='Обновить', cancel='Позже',
+                )
                 if result:
                     await run.io_bound(lambda: YtDlpUpdater.update(add_log))
             else:
                 add_log('✓ yt-dlp актуален', '#4ade80')
         else:
             add_log(f'yt-dlp: локальная {local or "?"} / последняя {latest or "?"}', '#94a3b8')
-
-    async def clarify_update(msg: str) -> bool:
-        result = await ui.confirm(msg, cancel='Позже')
-        return result
 
     # ══════════════════════════════════════════════════════════════
     # UI LAYOUT
@@ -2493,14 +2447,11 @@ async def main_page():
     # ══════════════════════════════════════════════════════════════
     
     # Clear log
-    def clear_log_btn(e=None):
-        async def confirm():
-            result = await ui.confirm('Очистить весь лог?', cancel='Нет')
-            if result:
-                client_log.clear()
-                update_log()
-                ui.notify('Лог очищен', type='positive', position='top')
-        confirm()
+    async def clear_log_btn(e=None):
+        if await confirm_dialog('Очистить весь лог?'):
+            client_log.clear()
+            update_log()
+            ui.notify('Лог очищен', type='positive', position='top')
 
     def copy_log_btn(e=None):
         plain = re.sub(r'<[^>]+>', '', '\n'.join(client_log))
@@ -2508,15 +2459,12 @@ async def main_page():
         ui.run_javascript(f'navigator.clipboard.writeText({safe_str})')
         ui.notify('Скопировано', type='positive', position='top')
 
-    def clear_history_btn(e=None):
-        async def confirm():
-            result = await ui.confirm('Очистить всю историю загрузок?', cancel='Нет')
-            if result:
-                history_data.clear()
-                save_history(history_data)
-                render_history()
-                ui.notify('История очищена', type='positive', position='top')
-        confirm()
+    async def clear_history_btn(e=None):
+        if await confirm_dialog('Очистить всю историю загрузок?'):
+            history_data.clear()
+            save_history(history_data)
+            render_history()
+            ui.notify('История очищена', type='positive', position='top')
 
     # Playlist analysis trigger
     async def analyze_and_show_playlist(e=None):
@@ -2617,7 +2565,7 @@ _STORAGE_SECRET = resolve_storage_secret()
 install_auth_middleware(_AUTH_TOKEN)
 
 ui.run(
-    title='0xONI Downloader',
+    title=APP_NAME,
     favicon='icon.ico',
     port=8765,
     host=_BIND_HOST,
