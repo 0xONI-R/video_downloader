@@ -26,9 +26,16 @@ def print_msg(message):
 
 def install_dependencies():
     deps = ['yt-dlp', 'pyinstaller', 'nicegui', 'browser-cookie3', 'aiohttp']
+    import_names = {
+        'yt-dlp': 'yt_dlp',
+        'pyinstaller': 'PyInstaller',
+        'nicegui': 'nicegui',
+        'browser-cookie3': 'browser_cookie3',
+        'aiohttp': 'aiohttp',
+    }
     for pkg in deps:
         try:
-            __import__(pkg.replace('-', '_'))
+            __import__(import_names.get(pkg, pkg.replace('-', '_')))
             print_msg(f"✅ {pkg} уже установлен")
         except ImportError:
             print_msg(f"⏳ Устанавливаем {pkg}...")
@@ -57,7 +64,7 @@ def build_executable():
     print_msg(f"🏗️ Сборка {name} из {script}...")
     
     cmd = [
-        'pyinstaller',
+        sys.executable, '-m', 'PyInstaller',
         '--onefile',
         '--name', name,
         '--collect-all', 'yt_dlp',
