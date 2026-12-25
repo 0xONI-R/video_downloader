@@ -16,8 +16,13 @@ import re
 import time
 import json
 import html
+import hmac
+import base64
 import shutil
+import socket
 import asyncio
+import secrets
+import ipaddress
 import threading
 import tempfile
 import subprocess
@@ -54,6 +59,283 @@ SETTINGS_FILE = Path("settings.json")
 visitor_count = 0
 download_count = 0
 _counter_lock = threading.Lock()
+
+# ─── Security / env-based settings ───────────────────────────────
+DEFAULT_HOST = '127.0.0.1'
+DEFAULT_MAX_FILESIZE = 2 * 1024 ** 3      # 2 GiB
+DEFAULT_MAX_PLAYLIST_ITEMS = 50
+DEFAULT_MAX_URL_LENGTH = 2048
+_SIZE_UNITS = {'': 1, 'B': 1, 'K': 1024, 'KB': 1024, 'M': 1024 ** 2,
+               'MB': 1024 ** 2, 'G': 1024 ** 3, 'GB': 1024 ** 3,
+               'T': 1024 ** 4, 'TB': 1024 ** 4}
+
+
+def _env_str(name: str, default: str = '') -> str:
+    return (os.environ.get(name) or default).strip()
+
+
+def _parse_size(raw: str) -> Optional[int]:
+    """Parse '2G' / '500M' / '1048576' into bytes. None for off/unlimited."""
+    text = (raw or '').strip().lower()
+    if text in ('0', 'off', 'none', 'unlimited', 'false'):
+        return None
+    m = re.fullmatch(r'(\d+(?:\.\d+)?)\s*([kmgt]?b?)', text)
+    if not m:
+        raise ValueError(f'Некорректный размер: {raw!r}')
+    value = float(m.group(1))
+    unit = m.group(2).upper()
+    if unit not in _SIZE_UNITS:
+        raise ValueError(f'Некорректный размер: {raw!r}')
+    return int(value * _SIZE_UNITS[unit])
+
+
+def get_max_filesize() -> Optional[int]:
+    """Max download size in bytes (yt-dlp max_filesize); None = unlimited."""
+    raw = _env_str('VD_MAX_FILESIZE')
+    if not raw:
+        return DEFAULT_MAX_FILESIZE
+    try:
+        return _parse_size(raw)
+    except ValueError:
+        print(f'⚠ VD_MAX_FILESIZE={raw!r} некорректен — использую {DEFAULT_MAX_FILESIZE} байт')
+        return DEFAULT_MAX_FILESIZE
+
+
+def _env_positive_int(name: str, default: int, maximum: int = 10000) -> int:
+    raw = _env_str(name)
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        print(f'⚠ {name}={raw!r} некорректен — использую {default}')
+        return default
+    if value < 1:
+        print(f'⚠ {name}={raw!r} должен быть >= 1 — использую {default}')
+        return default
+    return min(value, maximum)
+
+
+def get_max_playlist_items() -> int:
+    return _env_positive_int('VD_MAX_PLAYLIST_ITEMS', DEFAULT_MAX_PLAYLIST_ITEMS, 1000)
+
+
+def get_max_url_length() -> int:
+    return _env_positive_int('VD_MAX_URL_LENGTH', DEFAULT_MAX_URL_LENGTH, 65536)
+
+
+def resolve_storage_secret() -> str:
+    """Storage secret from VD_STORAGE_SECRET or a fresh random value per launch."""
+    secret = _env_str('VD_STORAGE_SECRET')
+    if secret:
+        return secret
+    return secrets.token_urlsafe(32)
+
+
+def is_loopback_host(host: str) -> bool:
+    h = (host or '').strip().strip('[]').lower()
+    if not h:
+        return False
+    if h == 'localhost':
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def get_auth_token() -> str:
+    return _env_str('VD_AUTH_TOKEN')
+
+
+def resolve_bind_config() -> tuple[str, str]:
+    """Return (host, auth_token). Non-loopback bind requires VD_AUTH_TOKEN;
+    otherwise it is refused and we fall back to 127.0.0.1."""
+    requested = _env_str('VD_HOST', DEFAULT_HOST) or DEFAULT_HOST
+    token = get_auth_token()
+    host = requested
+    if not is_loopback_host(host) and not token:
+        print(
+            f'⚠ VD_HOST={requested!r} не является loopback, а VD_AUTH_TOKEN не задан — '
+            f'отказываюсь слушать внешний интерфейс, использую {DEFAULT_HOST}'
+        )
+        host = DEFAULT_HOST
+    return host, token
+
+
+def _is_blocked_ip(ip) -> bool:
+    """True for any non-public / special-purpose address (incl. wrapped IPv4)."""
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None and _is_blocked_ip(ip.ipv4_mapped):
+            return True
+        if ip.sixtofour is not None and _is_blocked_ip(ip.sixtofour):
+            return True
+        if ip.teredo is not None and any(_is_blocked_ip(x) for x in ip.teredo):
+            return True
+    return (
+        not ip.is_global
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def _parse_ip_literal(host: str):
+    """Parse IP literal including alternative IPv4 forms (127.1, 0x7f.1, 2130706433)."""
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    try:
+        return ipaddress.IPv4Address(socket.inet_aton(host))
+    except (OSError, ValueError):
+        return None
+
+
+def validate_user_url(url: str) -> str:
+    """Validate a user-supplied URL and block SSRF targets.
+
+    Allows only http/https public hosts. Resolves hostnames and rejects
+    loopback/private/link-local/reserved/multicast/unspecified addresses.
+    Raises ValueError with a user-facing message on rejection.
+    """
+    if not isinstance(url, str):
+        raise ValueError('Ссылка должна быть строкой')
+    url = url.strip()
+    if not url:
+        raise ValueError('Пустая ссылка')
+    if len(url) > get_max_url_length():
+        raise ValueError(f'Ссылка слишком длинная (>{get_max_url_length()} символов)')
+
+    try:
+        parsed = urlparse(url)
+    except ValueError as e:
+        raise ValueError(f'Некорректная ссылка: {e}')
+    scheme = (parsed.scheme or '').lower()
+    if scheme not in ('http', 'https'):
+        raise ValueError('Разрешены только ссылки http:// и https://')
+    try:
+        host = parsed.hostname
+    except ValueError:
+        host = None
+    if not host:
+        raise ValueError('В ссылке не указан хост')
+
+    host_low = host.rstrip('.').lower()
+    if host_low == 'localhost' or host_low.endswith('.localhost'):
+        raise ValueError('Локальные адреса (localhost) запрещены')
+    if host_low.endswith('.local') or host_low.endswith('.internal'):
+        raise ValueError('Локальные домены (.local/.internal) запрещены')
+
+    # IP literal (including alternative notations) — check without DNS
+    literal_ip = _parse_ip_literal(host_low)
+    if literal_ip is not None:
+        if _is_blocked_ip(literal_ip):
+            raise ValueError(f'Запрещённый адрес: {literal_ip} (локальные/внутренние сети)')
+        return url
+
+    try:
+        port = parsed.port or (443 if scheme == 'https' else 80)
+    except ValueError:
+        raise ValueError('Некорректный порт в ссылке')
+
+    try:
+        infos = socket.getaddrinfo(host_low, port, type=socket.SOCK_STREAM)
+    except (socket.gaierror, UnicodeError, OSError) as e:
+        raise ValueError(f'Не удалось разрешить хост {host_low}: {e}')
+
+    if not infos:
+        raise ValueError(f'Не удалось разрешить хост {host_low}')
+
+    seen = set()
+    for info in infos:
+        raw_ip = str(info[4][0]).split('%')[0]
+        try:
+            ip = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            raise ValueError(f'Некорректный адрес хоста {host_low}')
+        if ip in seen:
+            continue
+        seen.add(ip)
+        if _is_blocked_ip(ip):
+            raise ValueError(
+                f'Хост {host_low} указывает на запрещённый адрес {ip} (локальные/внутренние сети)'
+            )
+    if not seen:
+        raise ValueError(f'Не удалось разрешить хост {host_low}')
+    return url
+
+
+def _token_candidates(headers, cookies) -> list[str]:
+    """Extract auth token candidates from Authorization / custom headers / cookie."""
+    candidates: list[str] = []
+    auth = ''
+    try:
+        auth = headers.get('authorization', '') or ''
+    except Exception:
+        auth = ''
+    low = auth.lower()
+    if low.startswith('bearer '):
+        candidates.append(auth[7:].strip())
+    elif low.startswith('basic '):
+        try:
+            decoded = base64.b64decode(auth[6:].strip(), validate=True).decode('utf-8')
+            user, sep, password = decoded.partition(':')
+            if sep:
+                candidates.append(password)
+                candidates.append(user)
+        except Exception:
+            pass
+    for name in ('x-auth-token', 'x-api-key'):
+        value = ''
+        try:
+            value = headers.get(name, '') or ''
+        except Exception:
+            value = ''
+        if value:
+            candidates.append(value.strip())
+    try:
+        cookie_val = cookies.get('vd_auth_token')
+    except Exception:
+        cookie_val = None
+    if cookie_val:
+        candidates.append(str(cookie_val).strip())
+    return candidates
+
+
+def token_authorized(headers, cookies, token: str) -> bool:
+    """Constant-time check of any supplied token candidate against the expected token."""
+    if not token:
+        return True
+    expected = token.encode('utf-8')
+    for candidate in _token_candidates(headers, cookies):
+        try:
+            if hmac.compare_digest(candidate.encode('utf-8'), expected):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def install_auth_middleware(token: str):
+    """Attach HTTP auth middleware when a token is configured."""
+    if not token:
+        return
+    from fastapi.responses import PlainTextResponse
+
+    @app.middleware('http')
+    async def _vd_auth_middleware(request, call_next):
+        if not token_authorized(request.headers, request.cookies, token):
+            return PlainTextResponse(
+                'Unauthorized',
+                status_code=401,
+                headers={'WWW-Authenticate': 'Basic realm="0xONI Downloader"'},
+            )
+        return await call_next(request)
+
 
 def load_visitor_count():
     global visitor_count
@@ -957,6 +1239,7 @@ async def main_page():
         """Fetch and return available formats with size info."""
         nonlocal available_formats
         try:
+            validate_user_url(url)
             opts = {
                 'quiet': True, 'no_warnings': True,
                 'user_agent': get_random_user_agent(),
@@ -1026,8 +1309,10 @@ async def main_page():
     # ── Preview ───────────────────────────────────────────────────
     async def preview_video(e=None):
         url = (url_input.value or '').strip()
-        if not url.startswith(('http://', 'https://')):
-            ui.notify('Сначала вставь ссылку', type='info', position='top')
+        try:
+            url = validate_user_url(url)
+        except ValueError as e:
+            ui.notify(f'Ссылка отклонена: {e}', type='warning', position='top')
             return
         
         add_log('Получаю информацию...', '#38bdf8')
@@ -1153,12 +1438,15 @@ async def main_page():
     async def analyze_playlist(url: str):
         nonlocal playlist_videos, playlist_skipped
         try:
+            url = validate_user_url(url)
+            max_items = get_max_playlist_items()
             opts = {
                 'quiet': True, 'no_warnings': True,
                 'extract_flat': 'in_playlist',
                 'user_agent': get_random_user_agent(),
                 'socket_timeout': 30,
                 'ignoreerrors': True,
+                'playlistend': max_items,
             }
             opts.update(get_site_presets(url))
             
@@ -1169,7 +1457,7 @@ async def main_page():
                         return []
                     if info.get('_type') == 'playlist' or 'entries' in info:
                         entries = list(info.get('entries', []))
-                        return [e for e in entries if e is not None]
+                        return [e for e in entries if e is not None][:max_items]
                     return []
             
             videos = await run.io_bound(get_pl)
@@ -1179,14 +1467,22 @@ async def main_page():
             pl_title = ''
             try:
                 pl_title = (await run.io_bound(
-                    lambda: yt_dlp.YoutubeDL({'quiet': True}).extract_info(url, download=False)
+                    lambda: yt_dlp.YoutubeDL({
+                        'quiet': True, 'no_warnings': True,
+                        'playlistend': max_items,
+                    }).extract_info(url, download=False)
                 )).get('title', 'Плейлист')
             except Exception:
                 pl_title = 'Плейлист'
             
             add_log(f'📋 Плейлист: {pl_title} ({len(videos)} видео)', '#38bdf8')
+            if len(videos) >= max_items:
+                add_log(f'⚠ Показаны первые {max_items} видео (лимит VD_MAX_PLAYLIST_ITEMS)', '#fbbf24')
             render_playlist()
             
+        except ValueError as e:
+            add_log(f'Ссылка отклонена: {e}', '#f87171')
+            ui.notify(f'Ссылка отклонена: {e}', type='error', position='top')
         except Exception as e:
             add_log(f'Ошибка плейлиста: {str(e)[:80]}', '#f87171')
             ui.notify(f'Ошибка анализа плейлиста: {str(e)[:60]}', type='error')
@@ -1271,7 +1567,11 @@ async def main_page():
             'noprogress': True,
             'continuedl': True,
             'abort_on_error': False,
+            'playlistend': get_max_playlist_items(),
         }
+        max_filesize = get_max_filesize()
+        if max_filesize is not None:
+            ydl_opts['max_filesize'] = max_filesize
         
         # Site presets + cookies (cookies.txt / cookiesfrombrowser — не перетираем)
         ydl_opts.update(get_site_presets(url))
@@ -1330,8 +1630,14 @@ async def main_page():
             return
         
         url = (url_input.value or '').strip()
-        if not url or not url.startswith(('http://', 'https://')):
+        if not url:
             ui.notify('Вставь корректную ссылку', type='warning', position='top')
+            return
+        try:
+            url = validate_user_url(url)
+        except ValueError as e:
+            add_log(f'Ссылка отклонена: {e}', '#f87171')
+            ui.notify(f'Ссылка отклонена: {e}', type='error', position='top')
             return
         
         # Detect if playlist
@@ -1520,12 +1826,25 @@ async def main_page():
             ui.notify('Сначала проанализируйте плейлист', type='warning')
             return
         
-        # Filter selected videos
-        tasks = [
-            (i, v.get('webpage_url') or v.get('url'), v.get('title', f'Видео {i+1}'))
-            for i, v in enumerate(playlist_videos)
-            if i not in playlist_skipped
-        ]
+        # Filter selected videos (cap list size + validate each URL)
+        max_items = get_max_playlist_items()
+        tasks = []
+        skipped_invalid = 0
+        for i, v in enumerate(playlist_videos):
+            if i in playlist_skipped:
+                continue
+            if len(tasks) >= max_items:
+                break
+            v_url = v.get('webpage_url') or v.get('url')
+            try:
+                v_url = validate_user_url(v_url)
+            except ValueError as e:
+                skipped_invalid += 1
+                add_log(f'⚠ Пропущено видео #{i+1}: {e}', '#fbbf24')
+                continue
+            tasks.append((i, v_url, v.get('title', f'Видео {i+1}')))
+        if skipped_invalid:
+            ui.notify(f'Пропущено ссылок с запрещёнными адресами: {skipped_invalid}', type='warning')
         
         if not tasks:
             ui.notify('Не выбрано ни одного видео', type='warning')
@@ -1630,7 +1949,13 @@ async def main_page():
     async def download_thumbnail(e=None):
         url = (url_input.value or '').strip()
         if not url:
-            ui.notify('Вставьте ссылку', type='warning')
+            ui.notify('Вставьте ссылку', type='warning', position='top')
+            return
+        try:
+            url = validate_user_url(url)
+        except ValueError as v_err:
+            add_log(f'Ссылка отклонена: {v_err}', '#f87171')
+            ui.notify(f'Ссылка отклонена: {v_err}', type='error', position='top')
             return
         try:
             opts = {
@@ -1652,6 +1977,12 @@ async def main_page():
             add_log(f'Обложка: {thumb_url}', '#38bdf8')
             
             if thumb_url:
+                try:
+                    thumb_url = validate_user_url(thumb_url)
+                except ValueError as t_err:
+                    add_log(f'Обложка отклонена: {t_err}', '#f87171')
+                    ui.notify(f'Обложка отклонена: {t_err}', type='warning')
+                    return
                 import aiohttp
                 headers = {'User-Agent': get_random_user_agent()}
                 async with aiohttp.ClientSession() as session:
@@ -1999,6 +2330,12 @@ async def main_page():
         if not url:
             ui.notify('Вставьте ссылку на плейлист/канал', type='warning')
             return
+        try:
+            url = validate_user_url(url)
+        except ValueError as v_err:
+            add_log(f'Ссылка отклонена: {v_err}', '#f87171')
+            ui.notify(f'Ссылка отклонена: {v_err}', type='error', position='top')
+            return
         await analyze_playlist(url)
         playlist_panel.set_visibility(True)
         playlist_dl_btn.classes(remove='hidden')
@@ -2080,10 +2417,14 @@ def _background_cleanup():
 _background_cleanup()
 
 # ─── Run ──────────────────────────────────────────────────────────
+_BIND_HOST, _AUTH_TOKEN = resolve_bind_config()
+_STORAGE_SECRET = resolve_storage_secret()
+install_auth_middleware(_AUTH_TOKEN)
+
 ui.run(
     title='0xONI Downloader',
     favicon='icon.ico',
     port=8765,
-    host='0.0.0.0',
-    storage_secret='0xoni_downloader_secret_2025'
+    host=_BIND_HOST,
+    storage_secret=_STORAGE_SECRET
 )
